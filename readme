@@ -1,0 +1,229 @@
+# Rate Limiter as a Service (RLaaS)
+
+A production-grade, distributed rate limiting service built in Go. Protects APIs from abuse and traffic spikes using the **Token Bucket** algorithm with **atomic Redis operations** — designed for high-concurrency, low-latency, distributed environments.
+
+![Go](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-7.0-DC382D?style=flat&logo=redis&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=flat&logo=docker&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-green?style=flat)
+
+---
+
+## Overview
+
+Most rate limiters are implemented as libraries bolted onto a single server. This project is a **standalone service** — any application can call it over HTTP to check whether a request should be allowed. Because all state lives in Redis, multiple server instances share the same view of every client's token count with no inconsistency.
+
+```
+Client Apps
+    │
+    ▼
+API Gateway  ──────────────────────────────────────────────┐
+    │                                                       │
+    ▼                                                       │
+Rate Limiter Service  (horizontally scalable)              │
+ ┌─────────────┐  ┌─────────────┐  ┌─────────────┐        │
+ │  Instance 1 │  │  Instance 2 │  │  Instance 3 │        │
+ └──────┬──────┘  └──────┬──────┘  └──────┬──────┘        │
+        └─────────────────┼─────────────────┘              │
+                          ▼                                 │
+                    Redis Cluster  ◄──────────────────────┘
+```
+
+---
+
+## How It Works
+
+### Token Bucket Algorithm
+
+Each client (identified by API key, user ID, or IP) has a virtual "bucket" of tokens:
+
+- The bucket has a **capacity** (maximum burst size)
+- Tokens are added continuously at a fixed **refill rate**
+- Each incoming request consumes one token
+- If the bucket is empty, the request is rejected with `429 Too Many Requests`
+
+```
+tokens = min(capacity, current_tokens + refill_rate × elapsed_seconds)
+```
+
+**Example** — capacity: 10, refill: 5/sec:
+
+| Time  | Event                     | Tokens |
+|-------|---------------------------|--------|
+| 0.0s  | Service starts            | 10     |
+| 0.0s  | 8 requests arrive         | 2      |
+| 0.5s  | 2 more requests arrive    | 0 ✅   |
+| 0.5s  | 1 more request arrives    | 0 ❌ 429 |
+| 1.0s  | Refill (+5 tokens)        | 5      |
+
+### Why Token Bucket over Fixed Window?
+
+Fixed window counters reset abruptly at the window boundary — a client can make double their limit by hitting the end of one window and the start of the next. Token Bucket is continuous, so it handles burst traffic naturally without that loophole. Used in production by Stripe, Cloudflare, and AWS API Gateway.
+
+### Atomicity with Lua Scripts
+
+Under high concurrency, a naive check-then-decrement has a race condition: two requests read the same token count simultaneously and both get approved. This service executes the entire **refill → validate → deduct** sequence inside a single Redis Lua script — Redis runs Lua atomically, so no two operations can interleave.
+
+```
+Request 1 ──┐
+             ├── Redis Lua script (atomic) ──► single consistent state
+Request 2 ──┘         (no interleaving)
+```
+
+---
+
+## API Reference
+
+### Check a request
+
+```http
+POST /rate-limit/check
+Content-Type: application/json
+
+{
+  "client_id": "user_123"
+}
+```
+
+**Allowed:**
+```json
+HTTP 200
+{
+  "allowed": true,
+  "remaining_tokens": 7
+}
+```
+
+**Rate limited:**
+```json
+HTTP 429
+{
+  "allowed": false,
+  "remaining_tokens": 0,
+  "message": "Rate limit exceeded"
+}
+```
+
+### Manage rules
+
+```http
+POST   /rules              # create or update a rule for a client
+GET    /rules/:client_id   # fetch current rule
+DELETE /rules/:client_id   # remove a rule
+```
+
+**Create rule:**
+```json
+{
+  "client_id": "user_123",
+  "capacity": 10,
+  "refill_rate": 5,
+  "algorithm": "token_bucket"
+}
+```
+
+---
+
+## Project Structure
+
+```
+rate-limiter/
+├── cmd/
+│   └── main.go                  # entry point, wires everything together
+├── internal/
+│   ├── limiter/
+│   │   ├── limiter.go           # Limiter interface (Strategy pattern)
+│   │   ├── token_bucket.go      # Token Bucket implementation
+│   │   └── token_bucket_test.go
+│   ├── store/
+│   │   └── redis.go             # Redis client + Lua script execution
+│   ├── api/
+│   │   └── handlers.go          # HTTP handlers
+│   └── middleware/
+│       └── rate_limit.go        # Gin middleware (plug into any Go service)
+├── scripts/
+│   └── token_bucket.lua         # atomic Redis Lua script
+├── configs/
+│   └── config.go
+├── docker-compose.yml
+├── Dockerfile
+└── README.md
+```
+
+---
+
+## Running Locally
+
+**Prerequisites:** Go 1.22+, Docker
+
+```bash
+# 1. Clone
+git clone https://github.com/yourusername/rate-limiter.git
+cd rate-limiter
+
+# 2. Start Redis
+docker compose up redis -d
+
+# 3. Run the service
+go run cmd/main.go
+
+# 4. Test it
+curl -X POST http://localhost:8080/rate-limit/check \
+  -H "Content-Type: application/json" \
+  -d '{"client_id": "user_123"}'
+```
+
+**Full stack with Docker:**
+```bash
+docker compose up --build
+```
+
+---
+
+## Scalability
+
+Because state is centralized in Redis, the service scales horizontally with no coordination overhead between instances:
+
+```
+                    Load Balancer
+                   /      |      \
+            Server 1  Server 2  Server 3
+                   \      |      /
+                    Redis Cluster
+```
+
+Each server runs the same Lua script against the same Redis key — guaranteed consistency regardless of which instance handles the request.
+
+---
+
+## Tech Stack
+
+| Component | Technology | Purpose |
+|-----------|------------|---------|
+| Service   | Go 1.22    | Core runtime, high concurrency |
+| Framework | Gin        | HTTP routing |
+| State     | Redis 7    | Distributed token storage |
+| Atomicity | Lua scripts | Race-free token operations |
+| Container | Docker     | Reproducible deployment |
+| Metrics   | Prometheus | Request and latency observability |
+
+---
+
+## Roadmap
+
+- [x] Token Bucket algorithm
+- [x] Atomic Redis Lua scripts
+- [x] REST API with dynamic rule configuration
+- [x] Gin middleware for easy integration
+- [x] Docker + Docker Compose setup
+- [ ] Sliding Window algorithm (Strategy Pattern)
+- [ ] Prometheus + Grafana dashboard
+- [ ] gRPC interface
+- [ ] Kubernetes manifests
+- [ ] Multi-region Redis replication
+
+---
+
+## License
+
+MIT
