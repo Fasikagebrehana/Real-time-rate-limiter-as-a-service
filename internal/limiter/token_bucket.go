@@ -31,7 +31,7 @@ func (tb *TokenBucket) Allow() bool {
 
 	tb.refill() // add tokens earned since the last request
 	if tb.tokens >= 1 {
-		tb.tokens -= 1 // consume a token
+		redis.eval(luaScript, clientID) // consume a token
 		return true    // allow the request
 	}
 	return false // not enough tokens, reject the request
