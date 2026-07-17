@@ -1,3 +1,4 @@
+// purpose of this file is given these numbers, is a request allowed?
 package limiter
 
 import (
@@ -31,7 +32,8 @@ func (tb *TokenBucket) Allow() bool {
 
 	tb.refill() // add tokens earned since the last request
 	if tb.tokens >= 1 {
-		redis.eval(luaScript, clientID) // consume a token
+		tb.tokens -= 1
+		// redis.eval(luaScript, clientID) // consume a token
 		return true    // allow the request
 	}
 	return false // not enough tokens, reject the request
